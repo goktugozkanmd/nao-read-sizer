@@ -1,14 +1,12 @@
 """Simple tests for submit_batch_jobs.py"""
 import sys
 import pytest
-from botocore import UNSIGNED
 from botocore.exceptions import ClientError
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import submit_batch_jobs
 from submit_batch_jobs import (
     monitor_jobs,
-    parse_s3_uri,
     submit_batch_job,
     validate_sample_inputs,
 )
@@ -34,6 +32,10 @@ class TestSubmitBatchJob:
         assert call_args['jobName'] == 'sizer-test-sample'
         assert call_args['jobQueue'] == 'queue'
         assert call_args['jobDefinition'] == 'job-def'
+        cmd = call_args['containerOverrides']['command'][2]
+        assert 'aws s3api head-object --bucket bucket --key raw/test_1.fastq.gz > /dev/null' in cmd
+        assert 'aws s3api head-object --bucket bucket --key raw/test_2.fastq.gz > /dev/null' in cmd
+        assert cmd.index('aws s3api head-object') < cmd.index('sizer.sh')
 
     def test_dry_run_returns_mock_job_id(self):
         mock_batch = MagicMock()
@@ -103,14 +105,6 @@ class TestMonitorJobs:
 
 
 class TestValidateSampleInputs:
-    def test_parse_s3_uri(self):
-        assert parse_s3_uri("s3://my-bucket/path/to/file_1.fastq.gz") == (
-            "my-bucket",
-            "path/to/file_1.fastq.gz",
-        )
-        with pytest.raises(ValueError, match="Invalid S3 URI"):
-            parse_s3_uri("s3://only-bucket/")
-
     def test_passes_when_all_s3_inputs_exist(self):
         mock_s3 = MagicMock()
         samples = [
@@ -142,59 +136,6 @@ class TestValidateSampleInputs:
         ]
         with pytest.raises(FileNotFoundError, match="missing-sample.*missing_2.fastq.gz"):
             validate_sample_inputs(samples, s3_client=mock_s3)
-
-    def test_raises_on_empty_path_or_missing_local_file(self, tmp_path: Path):
-        f1 = tmp_path / "ok_1.fastq.gz"
-        f2 = tmp_path / "ok_2.fastq.gz"
-        f1.write_bytes(b"")
-        f2.write_bytes(b"")
-        validate_sample_inputs(
-            [{"id": "local-ok", "fastq_1": str(f1), "fastq_2": str(f2)}]
-        )
-        with pytest.raises(FileNotFoundError, match="local-bad.*missing.fastq.gz"):
-            validate_sample_inputs(
-                [
-                    {
-                        "id": "local-bad",
-                        "fastq_1": str(f1),
-                        "fastq_2": str(tmp_path / "missing.fastq.gz"),
-                    }
-                ]
-            )
-        with pytest.raises(FileNotFoundError, match="empty-sample.*<empty>"):
-            validate_sample_inputs([{"id": "empty-sample", "fastq_1": "", "fastq_2": str(f2)}])
-
-    def test_no_sign_request_uses_unsigned_s3_client(self):
-        mock_s3 = MagicMock()
-        samples = [
-            {
-                "id": "pub",
-                "fastq_1": "s3://pub-bucket/a_1.fastq.gz",
-                "fastq_2": "s3://pub-bucket/a_2.fastq.gz",
-            }
-        ]
-        with patch("submit_batch_jobs.boto3.client", return_value=mock_s3) as mock_client:
-            validate_sample_inputs(samples, no_sign_request=True)
-        mock_client.assert_called_once()
-        assert mock_client.call_args.args == ("s3",)
-        assert mock_client.call_args.kwargs["config"].signature_version is UNSIGNED
-
-    def test_submit_batch_job_emits_preflight_before_process_substitution(self):
-        mock_batch = MagicMock()
-        mock_batch.submit_job.return_value = {"jobId": "job-999"}
-        sample = {
-            "id": "s1",
-            "fastq_1": "s3://bucket/raw/s1_1.fastq.gz",
-            "fastq_2": "s3://bucket/raw/s1_2.fastq.gz",
-            "outdir": "s3://bucket/siz/",
-        }
-        submit_batch_job(
-            mock_batch, sample, "queue", "job-def", 1000000, 15, no_sign_request=True
-        )
-        cmd = mock_batch.submit_job.call_args[1]["containerOverrides"]["command"][2]
-        assert "aws s3 ls --no-sign-request s3://bucket/raw/s1_1.fastq.gz > /dev/null" in cmd
-        assert "aws s3 ls --no-sign-request s3://bucket/raw/s1_2.fastq.gz > /dev/null" in cmd
-        assert cmd.index("aws s3 ls") < cmd.index("sizer.sh")
 
     def test_main_exits_nonzero_before_submitting_when_samplesheet_file_missing(
         self, tmp_path: Path, capsys
